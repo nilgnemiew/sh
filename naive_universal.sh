@@ -54,8 +54,15 @@ function install_naive() {
     read -p "请输入用户名 (默认: user): " USERNAME
     USERNAME=${USERNAME:-user}
 
-    read -p "请输入密码 (默认: pass123456): " PASSWORD
-    PASSWORD=${PASSWORD:-pass123456}
+    read -p "请输入密码 (留空自动生成 16 位随机密码): " PASSWORD
+    if [ -z "$PASSWORD" ]; then
+        if command -v openssl >/dev/null 2>&1; then
+            PASSWORD=$(openssl rand -base64 48 | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 16)
+        else
+            PASSWORD=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16)
+        fi
+        echo -e "${GREEN}已自动生成 16 位随机密码${NC}"
+    fi
 
     # 2. System Optimization
     echo -e "${GREEN}正在优化系统网络设置 (BBR)...${NC}"
@@ -147,63 +154,6 @@ EOF
     echo -e "证书: ${YELLOW}权威证书 (Let's Encrypt)${NC}"
     echo -e "\n${GREEN}标准节点链接 (可直接导入客户端):${NC}"
     echo -e "${YELLOW}$NODE_LINK${NC}"
-    echo -e "${GREEN}========================================${NC}"
-}
-
-# Main Logic
-check_root
-show_menu
-
-case $CHOICE in
-    1)
-        install_naive
-        ;;
-    2)
-        uninstall_naive
-        ;;
-    3)
-        exit 0
-        ;;
-    *)
-        echo -e "${RED}无效选项${NC}"
-        ;;
-esac
-[Unit]
-Description=Caddy NaiveProxy Service
-After=network.target network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-Group=root
-WorkingDirectory=/etc/caddy
-ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=1048576
-LimitNPROC=512
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    # 8. Start Service
-    echo -e "${GREEN}正在启动服务并申请证书...${NC}"
-    systemctl daemon-reload
-    systemctl enable caddy
-    systemctl start caddy
-
-    # 9. Output Info
-    echo -e "${GREEN}========================================${NC}"
-    echo -e "${GREEN}       NaiveProxy 安装成功！           ${NC}"
-    echo -e "${GREEN}========================================${NC}"
-    echo -e "域名: ${YELLOW}$DOMAIN${NC}"
-    echo -e "端口: ${YELLOW}$PORT${NC}"
-    echo -e "用户名: ${YELLOW}$USERNAME${NC}"
-    echo -e "密码: ${YELLOW}$PASSWORD${NC}"
-    echo -e "证书: ${YELLOW}权威证书 (Let's Encrypt)${NC}"
-    echo -e "客户端连接字符串: ${YELLOW}https://$USERNAME:$PASSWORD@$DOMAIN${NC}"
     echo -e "${GREEN}========================================${NC}"
 }
 

@@ -7,18 +7,13 @@ KEY_FILE="$XB_DIR/reality.key"
 SERVICE_FILE="/etc/systemd/system/xray.service"
 ARGO_SERVICE="/etc/systemd/system/cloudflared-argo.service"
 ARGO_DOMAIN_FILE="$XB_DIR/argo_domain.txt"
+NODE_NAME_FILE="$XB_DIR/node_name.txt"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 CUSTOM_NAME="Xray"
-
-### 固定配置值
-FIXED_VLESS_UUID="93be88a8-1880-4359-90af-fd2d266a9863"
-FIXED_REALITY_SHORTID="b631f62d"
-FIXED_REALITY_PUBKEY="y4_s_qNaoQdxwD91KAZOHlpLcJpaSy0RBVflQv4-Zlw"
-FIXED_REALITY_PRIVKEY="SNpaGKzmrS131QIPhl92ato75liiD2_a12EomxDBz3U"
 
 ### 默认值
 DEFAULT_REALITY_PORT=443
@@ -60,13 +55,38 @@ gen_cert() {
   fi
 }
 
+get_xray_bin() {
+  command -v xray 2>/dev/null || echo "/usr/local/bin/xray"
+}
+
+parse_priv_key() {
+  awk -F': ' '/^Private[ ]?[Kk]ey:/ {print $2; exit}' | tr -d '[:space:]'
+}
+
+parse_pub_key() {
+  awk -F': ' '/^(Public[ ]?[Kk]ey|Password([ ]*\(PublicKey\))?):/ {print $2; exit}' | tr -d '[:space:]'
+}
+
 gen_reality_key() {
   mkdir -p "$XB_DIR"
-  if [ ! -f "$KEY_FILE" ]; then
-    echo -e "${GREEN}写入固定 Reality 密钥对...${NC}"
+  if [ ! -s "$KEY_FILE" ]; then
+    local xray_bin key_output priv_key pub_key
+    xray_bin="$(get_xray_bin)"
+    if [ ! -x "$xray_bin" ] && ! command -v "$xray_bin" >/dev/null 2>&1; then
+      echo -e "${RED}未找到 xray 可执行文件，无法生成 Reality 密钥对${NC}"
+      return 1
+    fi
+    echo -e "${GREEN}正在生成 Reality 密钥对...${NC}"
+    key_output=$("$xray_bin" x25519 2>/dev/null)
+    priv_key=$(printf '%s\n' "$key_output" | parse_priv_key)
+    pub_key=$(printf '%s\n' "$key_output" | parse_pub_key)
+    if [ -z "$priv_key" ] || [ -z "$pub_key" ]; then
+      echo -e "${RED}生成 Reality 密钥对失败${NC}"
+      return 1
+    fi
     cat > "$KEY_FILE" <<EOF
-PrivateKey: $FIXED_REALITY_PRIVKEY
-PublicKey: $FIXED_REALITY_PUBKEY
+PrivateKey: $priv_key
+PublicKey: $pub_key
 EOF
     chmod 600 "$KEY_FILE"
   fi
@@ -113,8 +133,31 @@ install_all() {
   CUSTOM_NAME=${INPUT_NAME:-Xray}
 
   mkdir -p "$XB_DIR" "$CERT_DIR"
+  echo "$CUSTOM_NAME" > "$NODE_NAME_FILE"
   gen_cert
-  gen_reality_key
+
+  local xray_bin VLESS_UUID REALITY_SHORTID REALITY_PRIVKEY
+  xray_bin="$(get_xray_bin)"
+  VLESS_UUID=$("$xray_bin" uuid 2>/dev/null)
+  if [ -z "$VLESS_UUID" ]; then
+    echo -e "${RED}生成 VLESS UUID 失败${NC}"
+    return 1
+  fi
+
+  REALITY_SHORTID=$(openssl rand -hex 4)
+  if [ -z "$REALITY_SHORTID" ]; then
+    echo -e "${RED}生成 Reality ShortID 失败${NC}"
+    return 1
+  fi
+
+  if $ENABLE_REALITY; then
+    gen_reality_key || return 1
+    REALITY_PRIVKEY=$(parse_priv_key < "$KEY_FILE")
+    if [ -z "$REALITY_PRIVKEY" ]; then
+      echo -e "${RED}读取 Reality 私钥失败${NC}"
+      return 1
+    fi
+  fi
 
   # 生成 inbounds
   INBOUNDS="["
@@ -126,7 +169,7 @@ install_all() {
       "port": '"$VL_PORT"',
       "protocol": "vless",
       "settings": {
-        "clients": [{"id": "'"$FIXED_VLESS_UUID"'", "flow": "xtls-rprx-vision"}],
+        "clients": [{"id": "'"$VLESS_UUID"'", "flow": "xtls-rprx-vision"}],
         "decryption": "none"
       },
       "streamSettings": {
@@ -137,8 +180,8 @@ install_all() {
           "dest": "'"$DOMAIN"':443",
           "xver": 0,
           "serverNames": ["'"$DOMAIN"'"],
-          "privateKey": "'"$FIXED_REALITY_PRIVKEY"'",
-          "shortIds": ["'"$FIXED_REALITY_SHORTID"'"]
+          "privateKey": "'"$REALITY_PRIVKEY"'",
+          "shortIds": ["'"$REALITY_SHORTID"'"]
         }
       }
     }'
@@ -152,7 +195,7 @@ install_all() {
       "listen": "127.0.0.1",
       "port": '"$WS_LOCAL_PORT"',
       "protocol": "vless",
-      "settings": {"clients": [{"id": "'"$FIXED_VLESS_UUID"'"}]},
+      "settings": {"clients": [{"id": "'"$VLESS_UUID"'"}]},
       "streamSettings": {
         "network": "ws",
         "wsSettings": {"path": "'"$WS_PATH"'"}
@@ -250,14 +293,33 @@ modify_config() {
 
 show_nodes() {
   [ ! -f "$XB_CONFIG" ] && { echo -e "${RED}配置文件不存在${NC}"; return; }
+  if [ -s "$NODE_NAME_FILE" ]; then
+    CUSTOM_NAME=$(cat "$NODE_NAME_FILE")
+  fi
+  CUSTOM_NAME=${CUSTOM_NAME:-Xray}
   IP=$(curl -s ipv4.ip.sb 2>/dev/null || echo "YOUR_IP")
   echo -e "\n${GREEN}===== 当前可用节点 =====${NC}\n"
 
   if jq -e '.inbounds[] | select(.tag=="reality")' "$XB_CONFIG" >/dev/null 2>&1; then
     echo -e "${GREEN}VLESS Reality:${NC}"
-    VL_PORT=$(jq '.inbounds[]|select(.tag=="reality")|.port' "$XB_CONFIG")
-    DOMAIN=$(jq -r '.inbounds[]|select(.tag=="reality")|.streamSettings.realitySettings.dest' "$XB_CONFIG" | cut -d: -f1)
-    echo "vless://$FIXED_VLESS_UUID@$IP:$VL_PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$DOMAIN&fp=chrome&pbk=$FIXED_REALITY_PUBKEY&sid=$FIXED_REALITY_SHORTID&type=tcp#$CUSTOM_NAME-Reality"
+    VL_PORT=$(jq -r '.inbounds[]|select(.tag=="reality")|.port' "$XB_CONFIG")
+    VL_UUID=$(jq -r '.inbounds[]|select(.tag=="reality")|.settings.clients[0].id' "$XB_CONFIG")
+    DOMAIN=$(jq -r '.inbounds[]|select(.tag=="reality")|(.streamSettings.realitySettings.serverNames[0] // (.streamSettings.realitySettings.dest | split(":")[0]))' "$XB_CONFIG")
+    SID=$(jq -r '.inbounds[]|select(.tag=="reality")|.streamSettings.realitySettings.shortIds[0]' "$XB_CONFIG")
+    PUB_KEY=""
+    if [ -s "$KEY_FILE" ]; then
+      PUB_KEY=$(parse_pub_key < "$KEY_FILE")
+    fi
+    if [ -z "$PUB_KEY" ]; then
+      PRIV_KEY=$(jq -r '.inbounds[]|select(.tag=="reality")|.streamSettings.realitySettings.privateKey // empty' "$XB_CONFIG")
+      if [ -n "$PRIV_KEY" ]; then
+        PUB_KEY=$("$(get_xray_bin)" x25519 -i "$PRIV_KEY" 2>/dev/null | parse_pub_key)
+      fi
+    fi
+    if [ -z "$PUB_KEY" ]; then
+      echo -e "${YELLOW}警告：未能读取或推导出 Reality 公钥，请检查 $KEY_FILE${NC}"
+    fi
+    echo "vless://$VL_UUID@$IP:$VL_PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$DOMAIN&fp=chrome&pbk=$PUB_KEY&sid=$SID&type=tcp#$CUSTOM_NAME-Reality"
     echo
   fi
 
@@ -265,8 +327,9 @@ show_nodes() {
     ARGO_DOMAIN=$(cat "$ARGO_DOMAIN_FILE" 2>/dev/null | sed 's|https://||')
     if [ -n "$ARGO_DOMAIN" ] && [ "$ARGO_DOMAIN" != "trycloudflare.com-placeholder" ]; then
       echo -e "${GREEN}VLESS WS + Argo Quick Tunnel:${NC}"
+      ARGO_UUID=$(jq -r '.inbounds[]|select(.tag=="vless-ws-argo")|.settings.clients[0].id' "$XB_CONFIG")
       WS_PATH=$(jq -r '.inbounds[]|select(.tag=="vless-ws-argo")|.streamSettings.wsSettings.path' "$XB_CONFIG")
-      echo "vless://$FIXED_VLESS_UUID@$ARGO_DOMAIN:443?encryption=none&security=tls&type=ws&host=$ARGO_DOMAIN&path=$WS_PATH#$CUSTOM_NAME-CDN"
+      echo "vless://$ARGO_UUID@$ARGO_DOMAIN:443?encryption=none&security=tls&type=ws&host=$ARGO_DOMAIN&path=$WS_PATH#$CUSTOM_NAME-CDN"
       echo -e "${YELLOW}提示：Argo 域名重启后可能变化，可通过 journalctl -u cloudflared-argo 查看最新域名${NC}\n"
     fi
   fi

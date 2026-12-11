@@ -34,11 +34,21 @@ install_singbox() {
        ARCH=$(uname -m)
        [ "$ARCH" == "x86_64" ] && ARCH="amd64"
        [ "$ARCH" == "aarch64" ] && ARCH="arm64"
-       # 自动获取当前最新稳定版
-       wget https://github.com/SagerNet/sing-box/releases/download/v1.10.1/sing-box-1.10.1-linux-$ARCH.tar.gz
-       tar -zxvf sing-box-*.tar.gz
-       cp sing-box-*/sing-box /usr/bin/
-       rm -rf sing-box-*
+       # 自动获取当前最新稳定版（失败时回退 1.10.1）
+       SB_VER=$(curl -fsSL --connect-timeout 10 https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null | jq -r '.tag_name // empty' | sed 's/^v//')
+       if [ -z "$SB_VER" ]; then
+         SB_VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
+       fi
+       if ! [[ "$SB_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+         echo -e "${RED}获取最新 sing-box 版本失败，回退使用 v1.10.1${NC}"
+         SB_VER="1.10.1"
+       else
+         echo -e "${GREEN}检测到 sing-box 最新稳定版: v${SB_VER}${NC}"
+       fi
+       wget -O "sing-box-${SB_VER}-linux-${ARCH}.tar.gz" "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-${ARCH}.tar.gz"
+       tar -zxvf "sing-box-${SB_VER}-linux-${ARCH}.tar.gz"
+       cp "sing-box-${SB_VER}-linux-${ARCH}/sing-box" /usr/bin/
+       rm -rf "sing-box-${SB_VER}-linux-${ARCH}" "sing-box-${SB_VER}-linux-${ARCH}.tar.gz"
     fi
   fi
 }
